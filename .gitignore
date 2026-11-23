@@ -9,3 +9,4 @@ tools/**/bin/
 tools/**/obj/
 resources/modeltool/
 /site/
+[Dd]esktop.ini
