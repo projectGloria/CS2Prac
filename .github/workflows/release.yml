@@ -1,22 +1,33 @@
-# Builds the Windows installer and publishes it as a GitHub Release.
-# Trigger: push a tag like v0.2.0 (must match "version" in package.json).
 name: Release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify everything, but do not publish
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  release:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
+  check:
+    uses: projectGloria/GloriaSetup/.github/workflows/app-check.yml@v0
 
-      - uses: actions/setup-node@v4
+  build:
+    needs: check
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 26
           cache: npm
@@ -25,33 +36,48 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Check tag matches package.json
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
-        run: |
-          v=$(node -p "require('./package.json').version")
-          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "Tag $GITHUB_REF_NAME does not match package.json version $v"; exit 1; }
-
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm run build:plugin
-      - run: npm run build:modeltool
-
-      # electron-builder uploads its files in parallel and each upload creates the release if none exists, which
-      # made two drafts for v1.0.0. Creating the draft once here (with the notes from docs/release-notes/<tag>)
-      # gives them one release to upload into.
-      - name: Create draft release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: bash
+      - name: Install and build
+        shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then exit 0; fi
-          node scripts/release-notes.mjs "$GITHUB_REF_NAME" > release-body.md
-          gh release create "$GITHUB_REF_NAME" --draft --title "CS2Prac ${GITHUB_REF_NAME#v}" --notes-file release-body.md
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:plugin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:modeltool
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build:bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx electron-builder --win dir --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build and publish installer
-        run: npm run release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Stage unpacked app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path stage | Out-Null
+          Copy-Item dist/win-unpacked/* stage/ -Recurse -Force
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app
+          path: stage/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    uses: projectGloria/GloriaSetup/.github/workflows/app-release.yml@v0
+    permissions:
+      contents: write
+    with:
+      version: ${{ needs.check.outputs.version }}
+      installer: ${{ needs.check.outputs.installer == 'true' }}
+      gloria_setup: ${{ needs.check.outputs.gloria_setup }}
+      dry_run: ${{ inputs.dry_run }}
